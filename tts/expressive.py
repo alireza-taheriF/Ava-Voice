@@ -40,6 +40,7 @@ from typing import Final
 import numpy as np
 
 from ava_voice.tts import dsp
+from ava_voice.tts.stance import DEFAULT_STANCE, STANCES, Stance, accent_curve, apply_stance, infer_stance
 
 __all__ = ["VoiceStyle", "style_from_profile", "ExpressiveVoice", "BACKCHANNELS"]
 
@@ -103,8 +104,12 @@ BACKCHANNELS: Final[dict[str, tuple[str, str]]] = {
 class ExpressiveVoice:
     """Emotion-driven, breathing renderer around :class:`~ava_voice.tts.vits.PersianVITS`."""
 
+    #: Named speaking stances (see :mod:`ava_voice.tts.stance`).
+    stances = STANCES
+
     def __init__(self, voice: object | None = None, intensity: float = 1.0, breaths: bool = True,
-                 seed: int | None = None, speed: float = 1.0, pitch_semitones: float = 0.0) -> None:
+                 seed: int | None = None, speed: float = 1.0, pitch_semitones: float = 0.0,
+                 default_stance: str = DEFAULT_STANCE, max_pause_ms: float = 130.0) -> None:
         if voice is None:
             from ava_voice.tts.vits import PersianVITS
 
@@ -118,14 +123,21 @@ class ExpressiveVoice:
         #: sound for a deep, slow voice. Applied on top of per-sentence emotion.
         self.speed = speed
         self.pitch_semitones = pitch_semitones
+        #: Stance used when a sentence has no cue (``render(stance="auto")``).
+        self.default_stance = default_stance
+        #: Longest silence kept inside a sentence when a stance is active.
+        self.max_pause_ms = max_pause_ms
         self._rng = random.Random(seed)
         self._cache: dict[tuple[str, int], np.ndarray] = {}
         self._lock = threading.Lock()
 
     # -------------------------------------------------------------- pieces
-    def _contour_ratio(self, n: int, f0: np.ndarray, voiced: np.ndarray, hop: int, style: VoiceStyle) -> np.ndarray:
-        """Per-sample pitch ratio: mean shift × range expansion × contour bend."""
+    def _contour_ratio(self, n: int, f0: np.ndarray, voiced: np.ndarray, hop: int, style: VoiceStyle,
+                       extra_st: np.ndarray | None = None) -> np.ndarray:
+        """Per-sample pitch ratio: mean shift × range expansion × contour bend × phrase melody."""
         st = np.full(n, style.pitch_semitones, np.float64)
+        if extra_st is not None:
+            st += extra_st
         t = np.linspace(0.0, 1.0, n)
         c, a = style.contour, style.contour_semitones
         if c == "rising":
@@ -153,24 +165,48 @@ class ExpressiveVoice:
             ratio *= dev[idx]
         return ratio
 
-    def _sentence(self, text: str, style: VoiceStyle) -> np.ndarray:
+    def _sentence(self, text: str, style: VoiceStyle, stance: Stance | None = None) -> np.ndarray:
         from dataclasses import replace
 
         style = replace(style, length_scale=style.length_scale / max(0.5, self.speed),
                         pitch_semitones=style.pitch_semitones + self.pitch_semitones)
+        if stance is not None:
+            # No two sentences are said exactly alike: a little random drift in speed and pitch.
+            style = replace(style, length_scale=style.length_scale * self._rng.uniform(0.97, 1.03),
+                            pitch_semitones=style.pitch_semitones + self._rng.uniform(-0.3, 0.3))
         v = self.voice
         ipa = v.phonemize(text)
         wav = v.synthesize_ipa(ipa, length_scale=style.length_scale, noise_scale=style.noise_scale,
                                noise_w=style.noise_w)
         if not len(wav):
             return wav
-        needs_pitch = abs(style.pitch_semitones) > 0.05 or style.contour_semitones > 0.05 or abs(style.range_gain) > 0.02
+        sr = self.sample_rate
+        extra = None
+        if stance is not None:
+            wav = dsp.compress_pauses(wav, sr, max_ms=self.max_pause_ms * style.pause_scale,
+                                      keep_edges_ms=12.0)
+            first, last = dsp.active_bounds(wav, sr)
+            extra = accent_curve(ipa, text, len(wav), sr, first, last, stance.accent * self.intensity)
+        needs_pitch = (abs(style.pitch_semitones) > 0.05 or style.contour_semitones > 0.05
+                       or abs(style.range_gain) > 0.02 or extra is not None)
         if needs_pitch:
-            hop = int(self.sample_rate * 0.005)
-            f0, voiced = dsp.track_f0(wav, self.sample_rate, 5.0)
-            ratio = self._contour_ratio(len(wav), f0, voiced, hop, style)
-            wav = dsp.psola(wav, self.sample_rate, ratio, 5.0, f0, voiced)
+            hop = int(sr * 0.005)
+            f0, voiced = dsp.track_f0(wav, sr, 5.0)
+            ratio = self._contour_ratio(len(wav), f0, voiced, hop, style, extra)
+            wav = dsp.psola(wav, sr, ratio, 5.0, f0, voiced)
         return dsp.apply_gain_db(wav, style.gain_db)
+
+    def resolve_stance(self, text: str, stance: str | Stance | None) -> Stance | None:
+        """``None``/``"none"`` → legacy (text emotion only); ``"auto"`` → inferred; or a named stance."""
+        if stance is None or stance == "none":
+            return None
+        if isinstance(stance, Stance):
+            return stance
+        if stance == "auto":
+            stance = infer_stance(text, self.default_stance)
+        if stance not in STANCES:
+            raise ValueError(f"unknown stance {stance!r}; choose from {sorted(STANCES)}")
+        return STANCES[stance]
 
     def breath(self, kind: str = "inhale", ms: float | None = None, relative_db: float = -24.0,
                speech_db: float = -20.0) -> np.ndarray:
@@ -192,11 +228,19 @@ class ExpressiveVoice:
         return wav
 
     # -------------------------------------------------------------- render
-    def render(self, text: str, leading_breath: bool | None = None) -> np.ndarray:
+    def render(self, text: str, leading_breath: bool | None = None,
+               stance: str | Stance | None = "auto") -> np.ndarray:
         """Text → expressive float32 speech at :attr:`sample_rate`.
 
         ``leading_breath``: force (True) or suppress (False) an inhale before
         the first sentence; ``None`` lets the breathing policy decide.
+
+        ``stance`` is how the speaker means the text: a name from
+        :data:`~ava_voice.tts.stance.STANCES`, ``"auto"`` (read the cues in each
+        sentence, default) or ``"none"`` (Ava's text-only emotion, as before
+        stances existed). With a stance, pauses inside sentences are tightened,
+        every sentence carries its own melody, and a short gap closes each
+        sentence so that sentences synthesized one by one still flow.
         """
         from ava_voice.core.speech_plan import plan_speech
 
@@ -205,8 +249,11 @@ class ExpressiveVoice:
         chunks: list[np.ndarray] = []
         for i, s in enumerate(plan.sentences):
             style = style_from_profile(s.prosody.profile, self.intensity)
+            st = self.resolve_stance(s.text, stance)
+            if st is not None:
+                style = apply_stance(style, st, self.intensity)
             words = len(s.text.split())
-            if i:
+            if i and st is None:
                 chunks.append(dsp.silence(sr, 180 * style.pause_scale / max(0.5, self.speed)))
             take = False
             if self.breaths:
@@ -218,7 +265,10 @@ class ExpressiveVoice:
                 sad = style.pitch_semitones < -0.3 and style.length_scale > 1.02
                 chunks.append(self.breath("exhale" if sad else "inhale"))
                 chunks.append(dsp.silence(sr, self._rng.uniform(40, 90)))
-            chunks.append(self._sentence(s.text, style))
+            chunks.append(self._sentence(s.text, style, st))
+            if st is not None:
+                question = s.text.rstrip().endswith(("؟", "?"))
+                chunks.append(dsp.silence(sr, (110 if question else 150) * style.pause_scale / max(0.5, self.speed)))
         return dsp.concat(chunks, sr)
 
 

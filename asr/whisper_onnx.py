@@ -98,8 +98,33 @@ def _drop_repeats(text: str) -> str:
     return text
 
 
+MAX_WINDOW_S = 28.0
+
+
+def split_long(audio: np.ndarray, target_s: float = 24.0, window_s: float = 4.0) -> list[np.ndarray]:
+    """Cut ``audio`` into pieces of at most ~28 s, each cut at the quietest 50 ms near ``target_s``.
+
+    Pieces never exceed ``MAX_WINDOW_S``; a cut is searched in ``[target_s - window_s, target_s + window_s]``.
+    """
+    hop = _SR // 20
+    out: list[np.ndarray] = []
+    start = 0
+    while len(audio) - start > int(MAX_WINDOW_S * _SR):
+        lo = start + int((target_s - window_s) * _SR)
+        hi = min(start + int((target_s + window_s) * _SR), start + int(MAX_WINDOW_S * _SR) - hop)
+        best, best_e = lo, float("inf")
+        for i in range(lo, hi, hop):
+            e = float(np.mean(audio[i:i + hop] ** 2))
+            if e < best_e:
+                best, best_e = i, e
+        out.append(audio[start:best + hop // 2])
+        start = best + hop // 2
+    out.append(audio[start:])
+    return out
+
+
 class WhisperOnnxASR:
-    def __init__(self, model_dir: str, language: str = "fa", threads: int | None = None, max_tokens: int = 200,
+    def __init__(self, model_dir: str, language: str = "fa", threads: int | None = None, max_tokens: int = 320,
                  pad_frames: int = 600) -> None:
         import onnxruntime as ort
 
@@ -161,8 +186,19 @@ class WhisperOnnxASR:
         return self.transcribe_16k(audio)
 
     def transcribe_16k(self, audio: np.ndarray) -> str:
-        """Transcribe float32 mono audio at 16 kHz."""
+        """Transcribe float32 mono audio at 16 kHz.
+
+        Whisper's window is 30 s; longer audio is cut at its quietest points (never mid-word if a pause
+        exists nearby) and the pieces are transcribed one after the other.
+        """
         audio = np.asarray(audio, np.float32)
+        if len(audio) < _SR // 10:
+            return ""
+        if len(audio) > int(MAX_WINDOW_S * _SR):
+            return " ".join(t for t in (self._transcribe_window(a) for a in split_long(audio)) if t)
+        return self._transcribe_window(audio)
+
+    def _transcribe_window(self, audio: np.ndarray) -> str:
         if len(audio) < _SR // 10:
             return ""
         cross_k, cross_v = self._enc.run(None, {self._enc.get_inputs()[0].name: self._features(audio)})
