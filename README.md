@@ -7,11 +7,26 @@ graph, a detected emotional vector, a prosody profile, and a frame-level acousti
 timeline. Every stage is deterministic, rule-based, immutable and serializable —
 no model weights, no randomness, no network calls.
 
-> **Status: pre-audio, Phase 0 of the patent path.** The pipeline now compiles
-> a paragraph into a per-sentence symbolic speech plan, including
-> **register-conditioned ezafe modulation** and a hertz F0 curve. It still does
-> **not** synthesize sound. See [Current status](#current-status) and
-> [`PATENT_ROADMAP.md`](PATENT_ROADMAP.md).
+> **Status: natural Persian speech.** Text runs through Ava's frontend
+> (normalization, number/date verbalization) and **Homo-GE2PE** G2P (short
+> vowels, ezafe, homographs), re-implemented in pure NumPy. The phonemes then
+> go to a **neural Persian VITS voice** on onnxruntime. Intelligibility is
+> measured, not assumed: Whisper-turbo recovers the text with **≈5–6 %
+> character error** on 20 phone-agent sentences. None of this needs PyTorch.
+> The older rule-based formant vocoder is kept as a dependency-free fallback.
+
+Speech is **expressive**. Ava's emotion and prosody engines drive tempo,
+pitch (formant-preserving PSOLA), intonation contour, loudness, pauses and
+breathing for every sentence. The voice takes breaths like a person, and it
+can produce backchannels ("بله"، "آهان"، "اوهوم"، "خب") for conversational
+agents.
+
+```bash
+pip install -e ".[neural]"                 # numpy + onnxruntime
+python -m ava_voice.tts.models fetch       # G2P (≈33 MB) + default voice (≈60 MB)
+python -m ava_voice.tts.vits --show-ipa "سلام! قیمت ۴۵۰,۰۰۰ تومان است." out.wav
+python -m ava_voice.tts.expressive "عالیه! خیلی خوشحالم. متأسفانه دکتر امروز نیستند." out.wav
+```
 
 ---
 
@@ -31,7 +46,12 @@ text
   │                                             ProsodyProfile
   └─ acoustics/    align phonemes → durations → F0 + energy curves        (Phase 2A)
                                                        ↓
-                                               AcousticProfile  ──▶ ✗ no vocoder yet
+                                               AcousticProfile
+  └─ tts/          formant_vocoder: glottal source → formant filters → PCM (fallback)
+
+Neural voice path (tts/vits.py):
+text → normalize + verbalize → Homo-GE2PE (NumPy T5) → espeak-style IPA + stress
+     → VITS voice (onnxruntime) → 22.05 kHz PCM;  prosody speaking_rate → length_scale
 ```
 
 `core/speech_plan.py` now walks that stack **per sentence** (with emotional
@@ -66,6 +86,107 @@ The repository root *is* the `ava_voice` package.
 | `tests/` | ~2.2k | Deterministic unit tests across all layers |
 | `infra/` | — | Dockerfile + docker-compose (API + Redis) |
 | `api/` `tts/` `clone/` `realtime/` `sdk/` `training/` | ~10 each | Reserved placeholders — no runtime logic |
+
+### Neural voice
+
+| Piece | What it is |
+| --- | --- |
+| `linguistics/ge2pe_numpy.py` | Homo-GE2PE (2+2-layer byte T5) forward pass and KV-cached beam search in NumPy. Output matches the published model, including homographs: `گل زیبا است` → *gol*, `کفشم پر از گل شد` → *gel*, `او دیروز مرد` → *mord*. About 0.1 s per sentence on CPU. It is also the new default backend of `neural_phonemizer`, so no torch is needed. |
+| `tts/vits.py` | `PersianVITS`: clause splitting, GE2PE → IPA mapping with stem-final stress (unstressed ezafe and clitics), `و` cliticised as */-o/*, VITS synthesis, `synthesize_plan()` applying the emotion-driven `speaking_rate`. Real-time factor ≈ 0.1 on 2 CPU cores. |
+| `tts/models.py` | Voice registry and downloader (`fetch`, `list`). Voices are Persian Piper/VITS models mirrored on the sherpa-onnx GitHub releases. |
+
+### Expressive speech (`tts/expressive.py`, `tts/dsp.py`)
+
+| Ava prosody field | What you hear | How |
+| --- | --- | --- |
+| `speaking_rate` | faster when happy, slower when sad | VITS `length_scale` |
+| `pitch_base` | higher voice for joy, lower for sadness | TD-PSOLA mean shift; formants stay put, so no chipmunk effect |
+| `pitch_variance` | lively vs. flat melody | VITS `noise_scale`/`noise_w` + PSOLA widening of the F0 range around its mean |
+| `contour_shape` | rising (excited, questioning), falling, oscillating, broken (agitated) | time-varying PSOLA ratio across the sentence |
+| `energy_level` | louder / softer | gain |
+| `pause_duration`, `pause_density` | longer gaps, more breaths | silence + breath placement |
+
+Breaths (`dsp.breath`) are shaped turbulence through a neutral vocal-tract
+envelope. An inhale swells and stops; an exhale (sigh) fades. They sit about
+24 dB below speech, before long sentences, after long pauses, and as a sigh
+before sad sentences. `ExpressiveVoice.backchannel()` renders cached
+reactions that a dialog system can play the moment the other person stops
+talking.
+
+Emotion does not cost intelligibility. On the 20-sentence Whisper test,
+expressive rendering measured **5.1 % CER** against 5.2 % for plain
+(`scripts/eval_intelligibility.py --expressive`). The emotion lexicon now also
+covers service and phone vocabulary (`عالیه`، `متأسفانه`، `ببخشید`، `حتماً`،
+`نگران نباشید` …).
+
+### Conversational pronunciation and self-correction
+
+People don't talk the way they write, and phone conversations are colloquial.
+On 20 everyday sentences (`scripts/data/colloquial_fa.txt`) the Whisper
+round-trip error fell from **27 % to 10 %**. Part of the 27 % was Whisper repeating itself on short clips, which is fixed as well. Four changes did the rest:
+
+* **G2P repairs.** The model sometimes emits ASCII digraphs on colloquial
+  input (`mishe`, `mikham`). These are mapped back (`mi$e` → *miʃe*).
+* **Verb stress.** Verbs with mi-/nemi- are stressed on the prefix
+  (*ˈmixɑːm*, *ˈnemidunam*), as in speech, not on the last syllable.
+* **Colloquial lexicon** (`linguistics/data/colloquial_lexicon.tsv`, ~150
+  entries): `بهت` → *behet*, `خونه` → *xune*, `بریم` → *ˈberim*, `می‌کنی` →
+  *mikoni* … Add your own entries in `~/.config/ava-voice/lexicon.tsv`.
+* **Self-correction** (`tts/self_check.py`). Ava speaks a sentence, Whisper
+  listens, and each misheard word is retried with the G2P's n-best readings
+  and vowel variants inside the same sentence. A variant is learned
+  (`learned_lexicon.tsv`) only if it at least halves the error *in every
+  trial*. Human-curated entries always win. Command:
+  `python -m ava_voice.tts.self_check sentences.txt --whisper-dir …`.
+
+**Delivery.** `ExpressiveVoice(speed=…, pitch_semitones=…)` sets the global
+pace and pitch on top of emotion. The default voice reads at about 4.3
+syllables/s with a median F0 of 103 Hz, which sounds slow and old.
+Conversational settings of speed 1.2 and +2 semitones raise that to about 5.2
+syllables/s and ~116 Hz, at 6.4 % CER (5.1 % at reading pace).
+
+### Clone a voice (`clone/`)
+
+To build a personal voice: record about 15 minutes in the browser, with a
+spoken consent step and live QC (`python -m ava_voice.clone.record`). Next,
+build a Piper training set phonemized exactly like Ava speaks
+(`clone.dataset`). Then fine-tune Piper's Persian checkpoint on a GPU and
+install the result (`clone.install`). The full guide is in
+[`clone/TRAINING.md`](clone/TRAINING.md). The training itself cannot run in
+this repository's CI, because it needs PyTorch and a GPU.
+
+**How the defaults were chosen.** Each candidate went through synthesize →
+Whisper-turbo → character error rate. The test was 20 sentences
+(`scripts/eval_intelligibility.py`; Whisper runs in NumPy + onnxruntime via
+`asr/whisper_onnx.py`):
+
+| Voice | CER (Piper noise defaults) |
+| --- | --- |
+| `ganji` (default) | 8.9 % → **5.2–6.2 %** with Ava's tuned noise (0.35 / 0.55) |
+| `haaniye` (female, low quality) | 11.1 % |
+| `ganji_adabi` | 11.2 % |
+| `gyro` | 12.1 % |
+| `reza_ibrahim` | 20.4 % |
+| `amir` | 23.8 % |
+
+Mapping choices were tested the same way on `gyro`. Stress marks helped
+(10.9 % vs. 11.8 % without). Long-marked `iː/uː`, a tapped `ɾ`, and dropping
+word-initial `ʔ` all hurt. The CER includes Whisper's own mistakes, so it is an
+upper bound on the TTS error. VITS is stochastic, so expect ±1 % between runs.
+
+### Render to audio (formant fallback)
+
+```python
+from ava_voice.core.speech_plan import plan_speech
+from ava_voice.tts.formant_vocoder import synthesize_plan, to_wav_bytes
+
+wav = to_wav_bytes(synthesize_plan(plan_speech("سلام! قیمت ۲۵۰ هزار تومان است.")))
+open("out.wav", "wb").write(wav)
+```
+
+or `python -m ava_voice.tts.formant_vocoder "متن" out.wav`. Pure standard
+library, deterministic for a fixed `seed`, about 30× faster than real time on
+one CPU core.
 
 ## Install
 
@@ -249,6 +370,15 @@ print(acoustic.total_duration_ms)           # 2649.4
 - **Persian normalization** — Arabic↔Persian character unification (`ي`→`ی`,
   `ك`→`ک`), ZWNJ binding, tatweel stripping, digit unification, abbreviation
   expansion, punctuation folding. The most complete module in the project.
+- **Number / date / time verbalization** (`linguistics/number_verbalizer.py`) —
+  runs inside the normalizer, so no digit glyph reaches G2P: cardinals up to
+  10¹⁵, thousands separators, decimals, `%`, ranges, ordinals, clock times,
+  Jalali and Gregorian `YYYY/MM/DD` dates, and leading-zero strings (Iranian
+  mobile numbers in 4-3-2-2 grouping).
+- **Neural Persian voice** — `tts/vits.py`: GE2PE-in-NumPy G2P + VITS on
+  onnxruntime, ≈5–6 % Whisper round-trip CER, RTF ≈ 0.1 on CPU.
+- **Formant fallback** — `tts/formant_vocoder.py` renders an `AcousticProfile`
+  with the plan's exact timing and F0 (tested by autocorrelation) to 16-bit PCM.
 - **Token graph** — typed, deterministic, serializable; thread-safe builder.
 - **Emotion detection** — 7 channels + valence/arousal/dominance + intensity,
   with negation handling and short-term emotional memory.
@@ -265,9 +395,13 @@ print(acoustic.total_duration_ms)           # 2649.4
 
 **What does not work — and why**
 
-1. **No audio output.** There is no vocoder, no acoustic model, no PCM path. The
-   `AcousticProfile` is a JSON control plan, not a waveform. **This is now the
-   main blocker.**
+1. **The neural voice follows the prosody plan per sentence, not per
+   phoneme.** Tempo, pitch level and range, contour, loudness and breathing
+   are applied, but Ava's per-phoneme durations and word-level emphasis only
+   reach the formant fallback. Conditioning a model on the plan, through a
+   fine-tune or an F0-controllable vocoder, is the next research step. Voice
+   choice is limited to existing Persian VITS voices, mostly male. A
+   high-quality female voice needs a dataset and a fine-tune.
 2. **Grapheme-to-phoneme depends on which backend you run.** With the default
    `legacy` rule engine, 66% of common words carry an unresolved `V` placeholder
    and the stream is not speakable. With `neural` that drops to 0% — but it costs
@@ -276,9 +410,9 @@ print(acoustic.total_duration_ms)           # 2649.4
 3. **Ezafe only under the neural backend.** `TOKEN.ezafe` is always `False` on
    `legacy`: undiacritized orthography does not mark it and the rule engine has no
    way to infer it.
-4. **Number verbalization is partial.** The neural backend expands `۱۴۰۳` to
-   *hezar o chaharsad o se*, but that is 3 words for 1 input token, which trips the
-   word-count guard and falls back. A verbalizer ahead of G2P is still needed.
+4. **Verbalization is rule-based.** Numbers are now spelled out ahead of G2P
+   (see above), but there is no ezafe-aware ordinal placement, no unit
+   expansion (`کیلو`, `km`) and no Latin-script handling.
 5. **Emotion coverage is narrow.** ~92 lexicon stems with exact-string matching
    and no morphological analysis, so inflected and colloquial forms (`خوبه`,
    `غمگینم`, `آرومم`) are missed. Sarcasm inverts.
@@ -294,8 +428,8 @@ print(acoustic.total_duration_ms)           # 2649.4
 
 | Priority | Work | Rough size |
 | --- | --- | --- |
-| 1 | Bridge to synthesis — speaker F0 baseline, voiced/unvoiced mask, phoneme id vocabulary | medium |
-| 2 | Number / date / abbreviation verbalization ahead of G2P | small |
+| 1 | ~~Neural voice~~ — done (GE2PE + VITS). Next: condition it on Ava's F0/duration plan | large |
+| 2 | ~~Number / date verbalization ahead of G2P~~ — done; units and Latin script remain | small |
 | 3 | Sentence segmentation with per-sentence prosody | small |
 | 4 | Broaden the emotion lexicon, or swap in a fine-tuned classifier | medium |
 | 5 | Calibrate the prosody constants against a Persian corpus | large |
