@@ -49,6 +49,65 @@ def concat(chunks: list[np.ndarray], sr: int, fade_ms: float = 8.0) -> np.ndarra
     return np.concatenate(out) if out else np.zeros(0, np.float32)
 
 
+def active_bounds(x: np.ndarray, sr: int, floor_db: float = -40.0) -> tuple[int, int]:
+    """Sample range ``[first, last)`` of the audible part (relative to the peak)."""
+    x = np.asarray(x, np.float32)
+    if not len(x):
+        return 0, 0
+    frame = max(1, int(sr * 0.005))
+    n = len(x) // frame
+    if n == 0:
+        return 0, len(x)
+    e = np.sqrt(np.mean(x[: n * frame].reshape(n, frame) ** 2, axis=1))
+    on = np.flatnonzero(e > e.max() * 10 ** (floor_db / 20.0))
+    if not len(on):
+        return 0, len(x)
+    return int(on[0] * frame), int(min(len(x), (on[-1] + 1) * frame))
+
+
+def compress_pauses(x: np.ndarray, sr: int, max_ms: float = 140.0, min_run_ms: float = 60.0,
+                    floor_db: float = -40.0, keep_edges_ms: float = 0.0) -> np.ndarray:
+    """Shorten every silence *inside* the utterance to at most ``max_ms``.
+
+    A neural voice leaves 200-400 ms gaps at commas; conversational speech
+    breathes through ~100-150 ms ones. Silences are found as runs of 5 ms
+    frames more than ``-floor_db`` below the peak, and the middle is cut out
+    (silence, so there is nothing to click against). The utterance's leading
+    and trailing silence is trimmed to ``keep_edges_ms``.
+    """
+    x = np.asarray(x, np.float32)
+    first, last = active_bounds(x, sr, floor_db)
+    if last <= first:
+        return x
+    lead = int(sr * keep_edges_ms / 1000.0)
+    body = x[first:last]
+    frame = max(1, int(sr * 0.005))
+    n = len(body) // frame
+    if n < 4:
+        return np.concatenate([np.zeros(lead, np.float32), body, np.zeros(lead, np.float32)])
+    e = np.sqrt(np.mean(body[: n * frame].reshape(n, frame) ** 2, axis=1))
+    quiet = e < e.max() * 10 ** (floor_db / 20.0)
+    keep = int(sr * max_ms / 1000.0)
+    min_run = max(1, int(min_run_ms / 5.0))
+    out, pos, i = [], 0, 0
+    while i < n:
+        if not quiet[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and quiet[j]:
+            j += 1
+        if j - i >= min_run and (j - i) * frame > keep:
+            a, b = i * frame, j * frame
+            half = keep // 2
+            out.append(body[pos : a + half])
+            pos = b - (keep - half)
+        i = j
+    out.append(body[pos:])
+    pad = np.zeros(lead, np.float32)
+    return np.concatenate([pad, *out, pad]).astype(np.float32)
+
+
 # --------------------------------------------------------------------------- #
 # Pitch tracking
 # --------------------------------------------------------------------------- #

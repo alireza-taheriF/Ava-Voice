@@ -119,6 +119,25 @@ expressive rendering measured **5.1 % CER** against 5.2 % for plain
 covers service and phone vocabulary (`عالیه`، `متأسفانه`، `ببخشید`، `حتماً`،
 `نگران نباشید` …).
 
+### Stances: how a sentence is *meant* (`tts/stance.py`)
+
+Emotion from the words alone makes every sentence of a call sound alike. A **stance** is a named way of speaking that
+the caller of the voice chooses (or `"auto"` infers from cues): `neutral, warm, cheerful, praise, encouraging, curious,
+empathic, apologetic, reassuring, serious, thinking, playful, farewell`. `ExpressiveVoice.render(text, stance=...)`:
+
+* blends the stance into the style (rate, pitch, range, contour, gain, pauses, breathiness; clamped to what PSOLA handles);
+* adds a **sentence melody** (`accent_curve`): phrase declination that re-sets after commas, pitch accents on emphasis words
+  ("خیلی", "دقیقاً", question words) and phrase-final words;
+* **compresses internal pauses** to ≤ 130 ms (`dsp.compress_pauses`; a neural voice leaves 200-400 ms at commas) and adds a
+  short natural gap after each sentence, so sentences synthesized one by one still flow;
+* adds small per-sentence random variation, so repeated sentences are never identical.
+
+`stance="none"` keeps the previous behaviour exactly. `scripts/measure_prosody.py` measures speaking rate, articulation rate,
+F0 mean/spread and pause share of any setting, so naturalness changes are numbers, not impressions; intelligibility is unchanged
+within run-to-run noise (`scripts/eval_intelligibility.py --stance auto`).
+
+`asr/whisper_onnx.py` also cuts audio longer than 28 s at its quietest points before transcribing (Whisper's window is 30 s).
+
 ### Conversational pronunciation and self-correction
 
 People don't talk the way they write, and phone conversations are colloquial.
