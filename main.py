@@ -29,7 +29,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import Depends, FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from ava_voice import __version__
 from ava_voice.core.cache import build_cache
@@ -44,6 +45,7 @@ from ava_voice.core.security import (
     warn_if_unauthenticated,
 )
 from ava_voice.core.session import SessionManager
+from ava_voice.interview.router import STATIC_DIR, router as interview_router
 
 _logger = get_logger("main")
 
@@ -206,6 +208,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await sessions.close(session.session_id)
             await connections.release()
+
+    app.include_router(interview_router)
+
+    @app.get("/", include_in_schema=False)
+    async def studio_home() -> RedirectResponse:
+        """Open the interview room. Probes stay on ``/health``."""
+        return RedirectResponse(url="/studio/")
+
+    app.mount("/studio", StaticFiles(directory=STATIC_DIR, html=True), name="studio")
 
     return app
 

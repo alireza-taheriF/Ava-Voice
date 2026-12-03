@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>آوا — مصاحبهٔ مهندس هوش مصنوعی</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/studio/app.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <div>
+        <strong>آوا</strong>
+        <p>مصاحبه‌گر فارسی · مهندس هوش مصنوعی</p>
+      </div>
+    </div>
+    <div class="meta" id="meta">
+      <span id="stage">آماده</span>
+      <span id="feel" hidden></span>
+    </div>
+  </header>
+
+  <main>
+    <ol class="steps" id="steps" aria-label="مراحل مصاحبه"></ol>
+
+    <section class="stage">
+      <canvas id="orb" width="640" height="640" aria-label="حضور آوا"></canvas>
+    </section>
+    <p class="caption" id="caption">برای شروع، نام‌تان را بنویسید و گفت‌وگو را باز کنید.</p>
+    <p class="status" id="status"></p>
+
+    <section class="log-wrap">
+      <ol class="log" id="log"></ol>
+    </section>
+  </main>
+
+  <footer class="dock">
+    <form id="start-form" class="row">
+      <label class="grow">
+        <span class="sr">نام</span>
+        <input id="name" name="name" maxlength="40" placeholder="نام شما (اختیاری)" autocomplete="name" />
+      </label>
+      <button type="submit" id="start" class="primary">شروع گفت‌وگو</button>
+    </form>
+    <form id="turn-form" class="row" hidden>
+      <button type="button" id="mic" class="mic" aria-pressed="false">صحبت کنم</button>
+      <label class="grow">
+        <span class="sr">پاسخ شما</span>
+        <input id="answer" name="answer" maxlength="2000" placeholder="پاسختان را بگویید یا بنویسید" />
+      </label>
+      <button type="submit" id="send" class="primary">بفرست</button>
+      <label class="auto">
+        <input type="checkbox" id="auto" checked />
+        گوش دادن خودکار
+      </label>
+    </form>
+    <section id="summary" class="summary" hidden></section>
+  </footer>
+  <script src="/studio/app.js"></script>
+</body>
+</html>

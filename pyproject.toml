@@ -87,11 +87,13 @@ packages = [
   "ava_voice.training",
   "ava_voice.tts",
   "ava_voice.asr",
+  "ava_voice.interview",
 ]
 
 [tool.setuptools.package-data]
 "ava_voice.linguistics" = ["data/*.tsv"]
 "ava_voice.clone" = ["data/*.txt", "data/*.html", "TRAINING.md"]
+"ava_voice.interview" = ["static/*"]
 
 [tool.pytest.ini_options]
 # Async tests are declared with @pytest.mark.asyncio but no mode was configured
