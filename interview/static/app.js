@@ -14,7 +14,7 @@ const send = document.getElementById("send");
 const startBtn = document.getElementById("start");
 const auto = document.getElementById("auto");
 const canvas = document.getElementById("orb");
-const ctx2d = canvas.getContext("2d");
+const gl = canvas.getContext("webgl", { alpha: true, antialias: true, premultipliedAlpha: false });
 
 STEPS.forEach((label) => {
   const li = document.createElement("li");
@@ -26,11 +26,16 @@ let sessionId = null;
 let busy = false;
 let listening = false;
 let recognition = null;
+let interrupted = false;
+let playDone = null;
+let speakingSince = 0;
+let bargeHits = 0;
+let micStream = null;
+let micAnalyser = null;
 const audio = new Audio();
 let audioCtx = null;
 let analyser = null;
 let source = null;
-const bins = () => new Uint8Array(analyser ? analyser.frequencyBinCount : 0);
 
 function paintSteps(index, done) {
   [...steps.children].forEach((li, i) => {
@@ -76,17 +81,49 @@ function play(url) {
     const done = () => {
       if (settled) return;
       settled = true;
+      playDone = null;
       audio.removeEventListener("ended", done);
       audio.removeEventListener("error", done);
       document.body.classList.remove("speaking");
+      mic.textContent = "صحبت کنم";
       resolve();
     };
+    playDone = done;
     audio.addEventListener("ended", done);
     audio.addEventListener("error", done);
     audio.src = url;
     document.body.classList.add("speaking");
+    mic.textContent = "صحبت کنم";
     audio.play().catch(done);
   });
+}
+
+async function armMic() {
+  if (micStream || !navigator.mediaDevices) return;
+  ensureAudio();
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true },
+    });
+  } catch (_) {
+    return;
+  }
+  const src = audioCtx.createMediaStreamSource(micStream);
+  micAnalyser = audioCtx.createAnalyser();
+  micAnalyser.fftSize = 512;
+  src.connect(micAnalyser);
+}
+
+function micLevel() {
+  if (!micAnalyser) return 0;
+  const raw = new Uint8Array(micAnalyser.fftSize);
+  micAnalyser.getByteTimeDomainData(raw);
+  let sum = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const v = (raw[i] - 128) / 128;
+    sum += v * v;
+  }
+  return Math.sqrt(sum / raw.length);
 }
 
 function applyTurn(data, who) {
@@ -109,7 +146,7 @@ function showScores(scores) {
   summary.hidden = false;
   summary.replaceChildren();
   const title = document.createElement("strong");
-  title.textContent = "جمع‌بندی";
+  title.textContent = "یادداشت برای بازبین انسانی، نه حکم استخدام";
   const ol = document.createElement("ol");
   Object.entries(scores).forEach(([key, value]) => {
     const li = document.createElement("li");
@@ -121,13 +158,15 @@ function showScores(scores) {
 }
 
 async function speakTurn(data) {
+  interrupted = false;
   applyTurn(data, "ava");
   send.disabled = true;
   answer.disabled = true;
   if (data.audio_url) {
-    status.textContent = "آوا حرف می‌زند";
+    status.textContent = "آوا سؤال را می‌پرسد.";
     await play(data.audio_url);
   }
+  if (interrupted) return;
   setBusy(false, "");
   if (!data.done && auto.checked) startListen();
 }
@@ -152,6 +191,7 @@ startForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (busy) return;
   ensureAudio();
+  armMic();
   setBusy(true, "آوا دارد صدا را آماده می‌کند…");
   try {
     const data = await post("/api/interview/session", { name: document.getElementById("name").value });
@@ -231,55 +271,120 @@ function stopListen() {
 }
 
 mic.addEventListener("click", () => {
+  if (document.body.classList.contains("speaking")) return;
   if (listening) stopListen();
   else startListen();
 });
 
+let energy = 0.04;
+let orb = null;
+
+function voiceLevel() {
+  if (!analyser) return 0;
+  const raw = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(raw);
+  let sum = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const v = (raw[i] - 128) / 128;
+    sum += v * v;
+  }
+  return Math.max(0, Math.min(1, (Math.sqrt(sum / raw.length) - 0.012) * 8));
+}
+
+function makeOrb() {
+  if (!gl) return null;
+  function shader(type, source) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, source);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error(gl.getShaderInfoLog(sh));
+      return null;
+    }
+    return sh;
+  }
+  const program = gl.createProgram();
+  const vs = shader(gl.VERTEX_SHADER, "attribute vec2 a;void main(){gl_Position=vec4(a,0.0,1.0);}");
+  const fs = shader(gl.FRAGMENT_SHADER, `
+    precision mediump float;
+    uniform vec2 uRes;
+    uniform float uTime;
+    uniform float uLevel;
+    void main() {
+      vec2 uv = (gl_FragCoord.xy / uRes) * 2.0 - 1.0;
+      uv.y = -uv.y;
+      float t = uTime * 0.001;
+      float breathe = 0.58 + 0.02 * sin(t * 1.1) + uLevel * 0.06;
+      float r = length(uv);
+      float drift = t * (0.35 + uLevel * 0.8);
+      float cloud = 0.5 + 0.5 * sin(uv.x * 2.4 + drift) * sin(uv.y * 2.1 - drift * 0.8);
+      float cloud2 = 0.5 + 0.5 * sin(dot(uv, vec2(1.7, -1.3)) * 3.0 + drift * 1.2);
+      vec3 gold = vec3(0.96, 0.62, 0.22);
+      vec3 mint = vec3(0.08, 0.62, 0.46);
+      vec3 iris = vec3(0.33, 0.24, 0.78);
+      vec3 deep = vec3(0.02, 0.08, 0.18);
+      vec3 ink = mix(mint, iris, smoothstep(0.25, 0.75, cloud));
+      ink = mix(ink, gold, cloud2 * 0.55);
+      float body = smoothstep(breathe, breathe - 0.08, r);
+      float core = pow(max(0.0, 1.0 - r / (breathe * 0.62)), 1.8);
+      vec3 col = mix(deep, ink, smoothstep(breathe, breathe * 0.2, r));
+      col = mix(col, gold, core * 0.38);
+      float fres = pow(clamp(r / breathe, 0.0, 1.0), 2.2);
+      col += mint * fres * body * 0.35;
+      float spec = pow(max(0.0, 1.0 - length(uv - vec2(-0.16, 0.2)) / 0.34), 4.0);
+      col += vec3(1.0, 0.95, 0.85) * spec * body * 0.28;
+      float glow = exp(-pow(max(r - breathe, 0.0) * 5.5, 2.0)) * (0.55 + uLevel * 0.35);
+      col += mix(mint, gold, 0.35) * glow;
+      float alpha = max(body, glow * 0.85);
+      gl_FragColor = vec4(col, alpha);
+    }
+  `);
+  if (!vs || !fs) return null;
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(program, "a");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.useProgram(program);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  return {
+    program,
+    uRes: gl.getUniformLocation(program, "uRes"),
+    uTime: gl.getUniformLocation(program, "uTime"),
+    uLevel: gl.getUniformLocation(program, "uLevel"),
+  };
+}
+
 function frame(time) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const size = 640;
-  if (canvas.width !== size * dpr) {
-    canvas.width = size * dpr;
-    canvas.height = size * dpr;
+  const box = canvas.getBoundingClientRect();
+  const size = Math.max(2, Math.round((box.width || 280) * dpr));
+  if (canvas.width !== size) {
+    canvas.width = size;
+    canvas.height = size;
   }
-  ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx2d.clearRect(0, 0, size, size);
-  let energy = 0.04 + 0.02 * Math.sin(time / 700);
-  const freq = new Uint8Array(64);
-  const speaking = !audio.paused && !audio.ended && audio.src;
-  if (speaking && analyser) {
-    const raw = new Uint8Array(analyser.frequencyBinCount);
-    analyser.getByteFrequencyData(raw);
-    energy = 0;
-    for (let i = 2; i < 40; i++) energy += raw[i];
-    energy = Math.min(1, energy / (38 * 180));
-    for (let i = 0; i < freq.length; i++) freq[i] = raw[i] || 0;
-  } else if (document.body.classList.contains("listening")) {
-    energy = 0.1 + 0.05 * Math.sin(time / 280);
-  }
-  const cx = size / 2;
-  const cy = size / 2;
-  const radius = 150 * (1 + energy * 0.28);
-  const glow = ctx2d.createRadialGradient(cx, cy, radius * 0.2, cx, cy, radius);
-  glow.addColorStop(0, "rgba(255, 236, 206, 0.95)");
-  glow.addColorStop(0.45, "rgba(240, 180, 90, 0.85)");
-  glow.addColorStop(1, "rgba(139, 124, 255, 0.05)");
-  ctx2d.fillStyle = glow;
-  ctx2d.beginPath();
-  ctx2d.arc(cx, cy, radius, 0, Math.PI * 2);
-  ctx2d.fill();
-  const n = 48;
-  for (let i = 0; i < n; i++) {
-    const ang = (i / n) * Math.PI * 2 + time / 1800;
-    const amp = speaking ? (freq[i % freq.length] / 255) : 0.15 + 0.1 * Math.sin(time / 400 + i);
-    const inner = radius + 16;
-    const outer = inner + 10 + amp * 54;
-    ctx2d.strokeStyle = i % 2 ? "rgba(125, 222, 200, 0.85)" : "rgba(240, 180, 90, 0.9)";
-    ctx2d.lineWidth = 3;
-    ctx2d.beginPath();
-    ctx2d.moveTo(cx + Math.cos(ang) * inner, cy + Math.sin(ang) * inner);
-    ctx2d.lineTo(cx + Math.cos(ang) * outer, cy + Math.sin(ang) * outer);
-    ctx2d.stroke();
+  const speaking = !audio.paused && !audio.ended && !!audio.src;
+  const listeningNow = document.body.classList.contains("listening");
+  let target = 0.08 + 0.04 * Math.sin(time / 1400);
+  if (speaking) target = 0.35 + voiceLevel() * 0.65;
+  else if (listeningNow) target = 0.22 + 0.06 * Math.sin(time / 420);
+  energy += (target - energy) * (speaking ? 0.18 : 0.05);
+  if (!orb) orb = makeOrb();
+  if (orb) {
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(orb.program);
+    gl.uniform2f(orb.uRes, canvas.width, canvas.height);
+    gl.uniform1f(orb.uTime, time);
+    gl.uniform1f(orb.uLevel, energy);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
   requestAnimationFrame(frame);
 }

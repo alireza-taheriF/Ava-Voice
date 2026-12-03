@@ -18,6 +18,9 @@ def test_short_answer_does_not_advance_and_rich_answer_is_quoted() -> None:
     box = InterviewRoom()
     session, opening = box.open("نگار")
     assert "نگار" in opening.text
+    assert "بپرید" not in opening.text
+    assert "نمی‌آیم" not in opening.text
+    assert "مکث" in opening.text
     assert opening.stance == "cheerful"
     assert opening.stage == 0
 
@@ -36,6 +39,20 @@ def test_short_answer_does_not_advance_and_rich_answer_is_quoted() -> None:
     assert quoted.stage == 0
 
 
+def test_interruption_and_candidate_question_do_not_score() -> None:
+    box = InterviewRoom()
+    session, _ = box.open("نگار")
+    held = box.answer(session.id, "حرفم تموم نشده بود، بذار بگم")
+    assert held.stage == 0
+    assert "ادامه بدهید" in held.text
+    assert "intro" not in (session.ratings)
+
+    asked = box.answer(session.id, "نتیجه کی می‌آید و استخدام می‌کنید؟")
+    assert asked.stage == 0
+    assert "انسان" in asked.text
+    assert session.ratings == {}
+
+
 def test_interview_reaches_a_closing_summary() -> None:
     box = InterviewRoom()
     session, _ = box.open("")
@@ -46,7 +63,7 @@ def test_interview_reaches_a_closing_summary() -> None:
             break
     assert spoken is not None and spoken.done
     assert spoken.scores is not None
-    assert "ممنونم" in spoken.text
+    assert "انسان" in spoken.text
     again = box.answer(session.id, RICH)
     assert again.done
 

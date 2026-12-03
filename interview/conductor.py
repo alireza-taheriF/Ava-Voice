@@ -75,7 +75,13 @@ EMOTION_LABELS = {
     "humor": "شوخ‌طبعی",
     "formality": "رسمیت",
 }
-_MAX_FOLLOWUPS = 3
+_MAX_FOLLOWUPS = 2
+_UNFINISHED = re.compile(
+    r"تموم نشده|تمام نشده|حرفم تموم|هنوز نگفتم|ادامه بدم|قطع نکن|صبر کن|بذار بگم|بگذار بگم|منقطع|اشتباه شنید"
+)
+_QUESTION_START = re.compile(
+    r"^(?:سوال|سؤال|می‌خواستم بپرسم|میخواستم بپرسم|میشه|می‌شه|یعنی|ببخشید یک سوال|ببخشید یک سؤال)"
+)
 
 
 @dataclass
@@ -102,6 +108,8 @@ class Session:
     done: bool = False
     last_emotion: str | None = None
     emotion: EmotionEngine = field(default_factory=EmotionEngine)
+    phase: str = "interview"
+    candidate_qs: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -112,8 +120,8 @@ def _tokens(text: str) -> list[str]:
 def _echo(text: str) -> str:
     clause = re.split(r"[.!?؟\n]", text, maxsplit=1)[0].strip(" ،,.")
     words = clause.split()
-    if len(words) > 16:
-        clause = " ".join(words[:16])
+    if len(words) > 8:
+        clause = " ".join(words[:8])
     return clause
 
 
@@ -160,16 +168,36 @@ def _stance_for(emotion: str | None, *, closing: bool, thin: bool) -> str:
 
 
 def _ack(echo: str, emotion: str | None, quality: int) -> str:
-    heard = echo if echo else "یک نکته گفتید"
+    bit = echo if echo else "حرف‌تان"
     if emotion in ("fear", "sadness"):
-        return f"نگران نباشید. این را شنیدم که {heard}."
+        if quality >= 4:
+            return f"نگران نباشید. این مشخص بود: {bit}."
+        return "نگران نباشید."
     if emotion == "anger":
-        return f"حق دارید این برایتان مهم باشد. شنیدم که {heard}."
+        return "حق دارید این برایتان مهم باشد."
     if quality >= 4:
-        return f"عالی، این بخش روشن بود: {heard}."
+        return f"این مشخص بود: {bit}."
     if quality <= 2:
-        return f"ممنون که گفتید. هنوز کلی است. درست شنیدم که {heard}؟"
-    return f"خب، پس {heard}."
+        return "این هنوز کلی است."
+    return f"پس {bit}."
+
+
+def _is_question(text: str, words: list[str]) -> bool:
+    if _UNFINISHED.search(text):
+        return False
+    if _QUESTION_START.search(text):
+        return True
+    return len(words) <= 14 and bool(re.search(r"[؟?]\s*$", text))
+
+
+def _meta_reply(text: str) -> str:
+    if re.search(r"طول|چقدر|دقیقه|زمان", text):
+        return "حدود یک ربع طول می‌کشد. شش سؤال است و هر کدام حداکثر یک پیگیری."
+    if re.search(r"نتیجه|استخدام|رد|قبول|نمره|کی خبر|تصمیم", text):
+        return "من استخدام نمی‌کنم. یادداشت این گفت‌وگو را یک انسان می‌خواند."
+    if re.search(r"تکرار|دوباره|نشنیدم|بلندتر", text):
+        return "حتماً، تکرار می‌کنم."
+    return "جزئیات شرکت پیش من نیست. تیم استخدام جوابش را می‌دهد."
 
 
 def _scores(ratings: dict[str, list[int]]) -> dict[str, int]:
@@ -193,7 +221,7 @@ def _close(session: Session) -> str:
         bits.append("در " + " و ".join(weak[:2]) + " هنوز جا دارد جزئیات بیشتری بگویید.")
     if not strong and not weak:
         bits.append("مسیر حرف‌تان قابل دنبال کردن بود.")
-    bits.append("از وقتی که گذاشتید ممنونم. موفق باشید.")
+    bits.append("یادداشت این گفت‌وگو را یک انسان می‌خواند و برای مرحلهٔ بعد خبر می‌دهد. ممنون از وقتتان.")
     return " ".join(bits)
 
 
@@ -218,8 +246,10 @@ class InterviewRoom:
         session = Session(id=uuid.uuid4().hex, name=cleaned)
         who = f"{cleaned}، " if cleaned else ""
         text = (
-            f"سلام {who}من آوا هستم. امروز مصاحبهٔ نقش مهندس هوش مصنوعی را با هم جلو می‌بریم. "
-            "راحت باشید. " + STAGES[0][2]
+            f"سلام {who}من آوا هستم و مصاحبهٔ نقش مهندس هوش مصنوعی را انجام می‌دهم. "
+            "چند سؤال دربارهٔ خودتان و تجربه‌تان می‌پرسم. در پایان می‌توانید سؤال بپرسید. "
+            "وقتی مکث کنید، جواب را تمام‌شده می‌گیرم. "
+            + STAGES[0][2]
         )
         with self._lock:
             self.sessions[session.id] = session
@@ -248,10 +278,31 @@ class InterviewRoom:
             )
         words = _tokens(text)
         content = [w for w in words if w not in _STOP and len(w) > 2]
+        question = STAGES[session.stage][2]
+        if _UNFINISHED.search(text):
+            return Spoken(
+                f"ادامه بدهید. عجله‌ای نیست. {question}",
+                "encouraging",
+                session.stage,
+                label,
+                False,
+                session.last_emotion,
+            )
+        if session.phase == "their_turn":
+            return self._their_turn(session, text, words, label)
         if len(content) < 2:
             return Spoken(
-                "صدایتان را کامل نشنیدم. لطفاً همان سؤال را کمی کامل‌تر بگویید.",
+                f"کامل نشنیدم. {question}",
                 "encouraging",
+                session.stage,
+                label,
+                False,
+                session.last_emotion,
+            )
+        if _is_question(text, words):
+            return Spoken(
+                f"{_meta_reply(text)} برگردیم سر سؤال. {question}",
+                "warm",
                 session.stage,
                 label,
                 False,
@@ -288,16 +339,14 @@ class InterviewRoom:
 
         session.retries = 0
         if session.stage >= len(STAGES) - 1:
-            session.done = True
-            stance = _stance_for(emotion, closing=True, thin=False)
+            session.phase = "their_turn"
             return Spoken(
-                f"{ack} {_close(session)}",
-                stance,
+                f"{ack} اگر سؤالی دارید بپرسید. اگر نه، بگویید تمام.",
+                "warm",
                 session.stage,
                 label,
-                True,
+                False,
                 emotion,
-                _scores(session.ratings),
             )
 
         session.stage += 1
@@ -305,3 +354,27 @@ class InterviewRoom:
         nxt = STAGES[session.stage]
         stance = _stance_for(emotion, closing=False, thin=False)
         return Spoken(f"{ack} {nxt[2]}", stance, session.stage, nxt[1], False, emotion)
+
+    def _their_turn(self, session: Session, text: str, words: list[str], label: str) -> Spoken:
+        finished = bool(re.search(r"نه|ندارم|نیست|ممنون|کافیه|تمام|تموم", text)) or not _is_question(text, words)
+        if finished or session.candidate_qs >= 2:
+            session.done = True
+            session.phase = "done"
+            return Spoken(
+                _close(session),
+                "farewell",
+                session.stage,
+                label,
+                True,
+                session.last_emotion,
+                _scores(session.ratings),
+            )
+        session.candidate_qs += 1
+        return Spoken(
+            f"{_meta_reply(text)} سؤال دیگری هست؟",
+            "warm",
+            session.stage,
+            label,
+            False,
+            session.last_emotion,
+        )
